@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using ICSharpCode.Decompiler;
@@ -13,8 +16,6 @@ namespace TazikDecompiler
 {
     public class Main : Form
     {
-
-        // forgot what it does but ok
         private TextBox txtDllPath = null!;
         private TextBox txtOutputDir = null!;
         private Button btnBrowseDll = null!;
@@ -25,6 +26,21 @@ namespace TazikDecompiler
         private Label lblStatus = null!;
         private TextBox txtLog = null!;
         private bool loggingEnabled;
+
+        private string? currentLogFile;
+        private readonly object logLock = new object();
+
+        private static readonly HashSet<char> InvalidFileChars = new HashSet<char>(Path.GetInvalidFileNameChars())
+        {
+            '\\', '/', ':', '*', '?', '"', '<', '>', '|'
+        };
+
+        private static readonly HashSet<string> ReservedWindowsNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
 
         public Main()
         {
@@ -41,11 +57,11 @@ namespace TazikDecompiler
 
             Label lblDll = new Label { Text = "DLL file:", AutoSize = true, Location = new Point(12, 15) };
             txtDllPath = new TextBox { Location = new Point(110, 12), Width = 440, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-            btnBrowseDll = new Button { Text = "Browse", Location = new Point(560, 10), Width = 90 };
+            btnBrowseDll = new Button { Text = "Browse", Location = new Point(560, 10), Width = 90, Anchor = AnchorStyles.Top | AnchorStyles.Right };
 
             Label lblOut = new Label { Text = "Output folder:", AutoSize = true, Location = new Point(12, 55) };
             txtOutputDir = new TextBox { Location = new Point(110, 52), Width = 440, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-            btnBrowseOutput = new Button { Text = "Browse", Location = new Point(560, 50), Width = 90 };
+            btnBrowseOutput = new Button { Text = "Browse", Location = new Point(560, 50), Width = 90, Anchor = AnchorStyles.Top | AnchorStyles.Right };
 
             chkLogging = new CheckBox { Text = "Enable logging", AutoSize = true, Location = new Point(12, 90) };
             chkLogging.CheckedChanged += (s, e) => loggingEnabled = chkLogging.Checked;
@@ -65,9 +81,9 @@ namespace TazikDecompiler
                 Size = new Size(638, 20),
                 Style = ProgressBarStyle.Marquee,
                 MarqueeAnimationSpeed = 30,
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Visible = false
             };
-            progressBar.Visible = false;
 
             lblStatus = new Label
             {
@@ -133,13 +149,14 @@ namespace TazikDecompiler
                     c.ForeColor = fore;
                 }
             }
+
             btnReverse.BackColor = accent;
             btnReverse.ForeColor = Color.White;
             progressBar.BackColor = controlBack;
             progressBar.ForeColor = accent;
         }
 
-        private void BtnBrowseDll_Click(object sender, EventArgs e)
+        private void BtnBrowseDll_Click(object? sender, EventArgs e)
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
             {
@@ -147,15 +164,16 @@ namespace TazikDecompiler
                 if (ofd.ShowDialog() == DialogResult.OK)
                 {
                     txtDllPath.Text = ofd.FileName;
-                    if (string.IsNullOrEmpty(txtOutputDir.Text))
+                    if (string.IsNullOrWhiteSpace(txtOutputDir.Text))
                     {
-                        txtOutputDir.Text = Path.Combine(Path.GetDirectoryName(ofd.FileName), "decompiled");
+                        string dir = Path.GetDirectoryName(ofd.FileName) ?? string.Empty;
+                        txtOutputDir.Text = Path.Combine(dir, "decompiled");
                     }
                 }
             }
         }
 
-        private void BtnBrowseOutput_Click(object sender, EventArgs e)
+        private void BtnBrowseOutput_Click(object? sender, EventArgs e)
         {
             using (FolderBrowserDialog fbd = new FolderBrowserDialog())
             {
@@ -166,7 +184,7 @@ namespace TazikDecompiler
             }
         }
 
-        private async void BtnReverse_Click(object sender, EventArgs e)
+        private async void BtnReverse_Click(object? sender, EventArgs e)
         {
             string dll = txtDllPath.Text.Trim();
             if (string.IsNullOrEmpty(dll))
@@ -180,13 +198,18 @@ namespace TazikDecompiler
                 return;
             }
 
+            string dllDir = Path.GetDirectoryName(dll) ?? string.Empty;
             string output = txtOutputDir.Text.Trim();
             if (string.IsNullOrEmpty(output))
             {
-                output = Path.Combine(Path.GetDirectoryName(dll), "decompiled");
+                output = Path.Combine(dllDir, "decompiled");
                 txtOutputDir.Text = output;
             }
             Directory.CreateDirectory(output);
+
+            currentLogFile = loggingEnabled
+                ? Path.Combine(dllDir, "tazik_decompiler_log.txt")
+                : null;
 
             btnReverse.Enabled = false;
             progressBar.Visible = true;
@@ -214,39 +237,47 @@ namespace TazikDecompiler
         private void Decompile(string inputDll, string outputDir)
         {
             var resolver = new UniversalAssemblyResolver(inputDll, false, null);
-            resolver.AddSearchDirectory(Path.GetDirectoryName(inputDll));
+            string? dllDir = Path.GetDirectoryName(inputDll);
+            if (!string.IsNullOrEmpty(dllDir))
+                resolver.AddSearchDirectory(dllDir);
             resolver.AddSearchDirectory(RuntimeEnvironment.GetRuntimeDirectory());
 
-            var settings = new DecompilerSettings(LanguageVersion.CSharp7_3);
-            settings.LoadInMemory = true;
-            settings.ThrowOnAssemblyResolveErrors = false;
+            // Если стоит совсем старая версия ICSharpCode.Decompiler и ругается на Latest — замени на CSharp7_3
+            var settings = new DecompilerSettings(LanguageVersion.Latest)
+            {
+                LoadInMemory = true,
+                ThrowOnAssemblyResolveErrors = false
+            };
 
             var decompiler = new CSharpDecompiler(inputDll, resolver, settings);
+            var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             int successCount = 0;
             int failCount = 0;
 
-            void ProcessType(ITypeDefinition type)
+            foreach (var type in decompiler.TypeSystem.MainModule.TopLevelTypeDefinitions)
             {
-                if (type.FullName.Contains("<") || type.FullName.Contains(">"))
-                    return;
+                if (type.Name == "<Module>" ||
+                    type.Name.StartsWith("<>") ||
+                    type.Name.StartsWith("<PrivateImplementationDetails>"))
+                {
+                    continue;
+                }
 
                 try
                 {
                     var fullTypeName = new FullTypeName(type.ReflectionName);
                     string code = decompiler.DecompileTypeAsString(fullTypeName);
-
-                    // deleting ILL comments if there will be some in decompile
                     code = RemoveIlComments(code);
 
-                    string ns = type.Namespace ?? string.Empty;
-                    string nsFolder = ns.Replace('.', Path.DirectorySeparatorChar);
-                    string typeFolder = Path.Combine(outputDir, nsFolder);
+                    string typeFolder = BuildSafeNamespacePath(outputDir, type.Namespace);
                     Directory.CreateDirectory(typeFolder);
 
-                    string fileName = type.ReflectionName.Replace('+', '_') + ".cs";
-                    string filePath = Path.Combine(typeFolder, fileName);
-                    File.WriteAllText(filePath, code);
+                    string shortName = GetShortReflectionName(type);
+                    string safeBaseName = SanitizeFileName(shortName, maxLength: 100);
+                    string filePath = GetUniqueFilePath(typeFolder, safeBaseName, ".cs", usedPaths);
+
+                    File.WriteAllText(filePath, code, Encoding.UTF8);
                     successCount++;
                     LogMessage($"Decompiled {type.FullName} -> {filePath}");
                 }
@@ -255,25 +286,102 @@ namespace TazikDecompiler
                     failCount++;
                     LogMessage($"Failed to decompile {type.FullName}: {ex.Message}");
                 }
-
-                foreach (var nested in type.NestedTypes)
-                {
-                    ProcessType(nested);
-                }
-            }
-
-            foreach (var type in decompiler.TypeSystem.MainModule.TypeDefinitions)
-            {
-                ProcessType(type);
             }
 
             LogMessage($"Finished. Types: {successCount} success, {failCount} failed.");
         }
 
-        private string RemoveIlComments(string code)
+        private static string GetShortReflectionName(ITypeDefinition type)
+        {
+            string name = type.ReflectionName;
+            if (!string.IsNullOrEmpty(type.Namespace) && name.StartsWith(type.Namespace + "."))
+            {
+                return name.Substring(type.Namespace.Length + 1);
+            }
+            return name;
+        }
+
+        private static string BuildSafeNamespacePath(string baseDir, string? ns)
+        {
+            if (string.IsNullOrWhiteSpace(ns))
+                return baseDir;
+
+            string current = baseDir;
+            foreach (string part in ns.Split('.'))
+            {
+                if (string.IsNullOrWhiteSpace(part))
+                    continue;
+                current = Path.Combine(current, SanitizeFileName(part, maxLength: 60));
+            }
+            return current;
+        }
+
+        private static string SanitizeFileName(string rawName, int maxLength = 100)
+        {
+            var sb = new StringBuilder(rawName.Length);
+            bool modified = false;
+
+            foreach (char c in rawName)
+            {
+                if (c == '+' || InvalidFileChars.Contains(c) || char.IsControl(c))
+                {
+                    sb.Append('_');
+                    if (c != '+')
+                        modified = true;
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+
+            string safe = sb.ToString().Trim(' ', '.');
+            if (string.IsNullOrEmpty(safe))
+            {
+                safe = "Obfuscated";
+                modified = true;
+            }
+
+            if (ReservedWindowsNames.Contains(safe))
+                safe = "_" + safe;
+
+            if (safe.Length > maxLength)
+            {
+                safe = safe.Substring(0, maxLength).TrimEnd(' ', '.');
+                modified = true;
+            }
+
+            if (modified)
+            {
+                safe = $"{safe}_{ShortHash(rawName)}";
+            }
+
+            return safe;
+        }
+
+        private static string GetUniqueFilePath(string dir, string baseName, string ext, HashSet<string> usedPaths)
+        {
+            string candidate = Path.Combine(dir, baseName + ext);
+            int i = 1;
+            while (!usedPaths.Add(candidate))
+            {
+                candidate = Path.Combine(dir, $"{baseName}_{i}{ext}");
+                i++;
+            }
+            return candidate;
+        }
+
+        private static string ShortHash(string input)
+        {
+            using var sha = SHA256.Create();
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(input));
+            return BitConverter.ToString(hash, 0, 4).Replace("-", "");
+        }
+
+        private static string RemoveIlComments(string code)
         {
             var lines = code.Split(new[] { '\n' }, StringSplitOptions.None);
-            var result = new System.Collections.Generic.List<string>();
+            var result = new List<string>(lines.Length);
             foreach (var line in lines)
             {
                 if (!line.TrimStart().StartsWith("//IL_"))
@@ -286,21 +394,22 @@ namespace TazikDecompiler
 
         private void LogMessage(string message)
         {
-            string timestamp = DateTime.Now.ToString("HH:mm:ss");
-            string line = $"[{timestamp}] {message}";
-            if (txtLog.InvokeRequired)
+            string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+
+            if (!IsDisposed)
             {
-                txtLog.Invoke(new Action(() => AppendLog(line)));
-            }
-            else
-            {
-                AppendLog(line);
+                if (txtLog.InvokeRequired)
+                    txtLog.BeginInvoke(new Action(() => AppendLog(line)));
+                else
+                    AppendLog(line);
             }
 
-            if (loggingEnabled && !string.IsNullOrEmpty(txtDllPath.Text))
+            if (currentLogFile != null)
             {
-                string logFile = Path.Combine(Path.GetDirectoryName(txtDllPath.Text), "tazik_decompiler_log.txt");
-                File.AppendAllText(logFile, line + Environment.NewLine);
+                lock (logLock)
+                {
+                    File.AppendAllText(currentLogFile, line + Environment.NewLine);
+                }
             }
         }
 
