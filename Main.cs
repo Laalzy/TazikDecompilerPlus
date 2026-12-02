@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Globalization;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.Metadata;
@@ -317,14 +318,27 @@ namespace TazikDecompiler
             return current;
         }
 
+private static bool IsBadFileChar(char c)
+        {
+            if (c == '+' || InvalidFileChars.Contains(c) || char.IsControl(c) || char.IsWhiteSpace(c))
+                return true;
+
+            UnicodeCategory cat = CharUnicodeInfo.GetUnicodeCategory(c);
+            return cat == UnicodeCategory.Format
+                || cat == UnicodeCategory.PrivateUse
+                || cat == UnicodeCategory.OtherNotAssigned
+                || cat == UnicodeCategory.Surrogate;
+        }
+
         private static string SanitizeFileName(string rawName, int maxLength = 100)
         {
             var sb = new StringBuilder(rawName.Length);
             bool modified = false;
+            bool hasReadableChar = false;
 
             foreach (char c in rawName)
             {
-                if (c == '+' || InvalidFileChars.Contains(c) || char.IsControl(c))
+                if (IsBadFileChar(c))
                 {
                     sb.Append('_');
                     if (c != '+')
@@ -333,11 +347,13 @@ namespace TazikDecompiler
                 else
                 {
                     sb.Append(c);
+                    if (char.IsLetterOrDigit(c))
+                        hasReadableChar = true;
                 }
             }
 
-            string safe = sb.ToString().Trim(' ', '.');
-            if (string.IsNullOrEmpty(safe))
+            string safe = sb.ToString().Trim(' ', '.', '_');
+            if (string.IsNullOrEmpty(safe) || !hasReadableChar)
             {
                 safe = "Obfuscated";
                 modified = true;
@@ -348,7 +364,7 @@ namespace TazikDecompiler
 
             if (safe.Length > maxLength)
             {
-                safe = safe.Substring(0, maxLength).TrimEnd(' ', '.');
+                safe = safe.Substring(0, maxLength).TrimEnd(' ', '.', '_');
                 modified = true;
             }
 
