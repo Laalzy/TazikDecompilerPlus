@@ -266,8 +266,9 @@ namespace TazikDecompiler
 
                 try
                 {
-                    var fullTypeName = new FullTypeName(type.ReflectionName);
-                    string code = decompiler.DecompileTypeAsString(fullTypeName);
+                    string code = !type.MetadataToken.IsNil
+                   ? decompiler.DecompileAsString(type.MetadataToken)
+                   : decompiler.DecompileTypeAsString(new FullTypeName(type.ReflectionName));
                     code = RemoveIlComments(code);
 
                     string typeFolder = BuildSafeNamespacePath(outputDir, type.Namespace);
