@@ -50,7 +50,7 @@ namespace TazikDecompiler
 
         private void InitializeComponent()
         {
-            Text = "TazikDecompiler";
+            Text = "TazikDecompiler+";
             Size = new Size(720, 600);
             MinimumSize = new Size(620, 500);
             Font = new Font("Segoe UI", 9F);
@@ -242,7 +242,7 @@ namespace TazikDecompiler
                 resolver.AddSearchDirectory(dllDir);
             resolver.AddSearchDirectory(RuntimeEnvironment.GetRuntimeDirectory());
 
-            // Если стоит совсем старая версия ICSharpCode.Decompiler и ругается на Latest — замени на CSharp7_3
+          // gemini helped here
             var settings = new DecompilerSettings(LanguageVersion.Latest)
             {
                 LoadInMemory = true,
